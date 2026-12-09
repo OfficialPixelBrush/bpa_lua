@@ -1,3 +1,5 @@
+// Provides the header-only helpers (bp_chunk_index etc.) in this single translation unit.
+#define ADDON_API_IMPLEMENTATION
 extern "C" {
 #include "addon_api.h"
 }
@@ -26,7 +28,7 @@ namespace {
 
 constexpr const char* ADDON_ID = "bpa_lua";
 constexpr const char* ADDON_NAME = "Lua";
-constexpr const char* ADDON_VERSION = "0.6.0"; // keep in sync with the release tag (checked by CI)
+constexpr const char* ADDON_VERSION = "0.7.0"; // keep in sync with the release tag (checked by CI)
 
 constexpr const char* scriptsDir = "lua";
 
@@ -435,6 +437,80 @@ int lua_world_getCurrent(lua_State* L) {
     return 1;
 }
 
+// Chunk queries. Chunk coordinates are chunk units (block x >> 4), not blocks.
+bp_vec2i checkChunkPos(lua_State* L, int idx) {
+    bp_vec2i pos;
+    pos.x = checkInt32(L, idx);
+    pos.y = checkInt32(L, idx + 1);
+    return pos;
+}
+int lua_world_isChunkLoaded(lua_State* L) {
+    bp_world* world = static_cast<bp_world*>(checkHandle(L, 1, "Expected a world handle"));
+    lua_pushboolean(L, g_api->world.isChunkLoaded(world, checkChunkPos(L, 2)));
+    return 1;
+}
+int lua_world_isChunkFinished(lua_State* L) {
+    bp_world* world = static_cast<bp_world*>(checkHandle(L, 1, "Expected a world handle"));
+    lua_pushboolean(L, g_api->world.isChunkFinished(world, checkChunkPos(L, 2)));
+    return 1;
+}
+
+// Chunk data is returned as a binary Lua string (one byte per entry) because a
+// table of 32768 values would be far slower to build. Read it with
+// string.byte(data, world.chunkIndex(x, y, z) + 1); block ids are unsigned
+// bytes here (ids >= 128 are the signed ids + 256). Returns nil if the chunk isn't loaded.
+extern "C++" {
+template <typename T, typename Fn>
+int pushChunkBytes(lua_State* L, size_t bytes, Fn fetch) {
+    bp_world* world = static_cast<bp_world*>(checkHandle(L, 1, "Expected a world handle"));
+    bp_vec2i pos = checkChunkPos(L, 2);
+    std::vector<T> buf(bytes / sizeof(T));
+    if (!fetch(world, pos, buf.data())) { lua_pushnil(L); return 1; }
+    lua_pushlstring(L, reinterpret_cast<const char*>(buf.data()), bytes);
+    return 1;
+}
+} // extern "C++"
+int lua_world_getChunkBlocks(lua_State* L) {
+    return pushChunkBytes<int8_t>(L, BP_CHUNK_VOLUME, [](bp_world* w, bp_vec2i p, int8_t* out) {
+        return g_api->world.getChunkBlockArray(w, p, out); });
+}
+int lua_world_getChunkMeta(lua_State* L) {
+    return pushChunkBytes<uint8_t>(L, BP_CHUNK_VOLUME, [](bp_world* w, bp_vec2i p, uint8_t* out) {
+        return g_api->world.getChunkMetaArray(w, p, out); });
+}
+// 2 bytes per entry: id, meta. Index with chunkIndex(...) * 2 + 1 (id) / + 2 (meta).
+int lua_world_getChunkBlockMeta(lua_State* L) {
+    static_assert(sizeof(bp_block) == 2, "bp_block is expected to be 2 bytes");
+    return pushChunkBytes<bp_block>(L, BP_CHUNK_VOLUME * sizeof(bp_block), [](bp_world* w, bp_vec2i p, bp_block* out) {
+        return g_api->world.getChunkBlockMetaArray(w, p, out); });
+}
+int lua_world_getChunkBlockLight(lua_State* L) {
+    return pushChunkBytes<uint8_t>(L, BP_CHUNK_VOLUME, [](bp_world* w, bp_vec2i p, uint8_t* out) {
+        return g_api->world.getChunkBlockLightArray(w, p, out); });
+}
+int lua_world_getChunkSkyLight(lua_State* L) {
+    return pushChunkBytes<uint8_t>(L, BP_CHUNK_VOLUME, [](bp_world* w, bp_vec2i p, uint8_t* out) {
+        return g_api->world.getChunkSkyLightArray(w, p, out); });
+}
+int lua_world_getChunkLight(lua_State* L) {
+    return pushChunkBytes<uint8_t>(L, BP_CHUNK_VOLUME, [](bp_world* w, bp_vec2i p, uint8_t* out) {
+        return g_api->world.getChunkLightArray(w, p, out); });
+}
+// 256 bytes, index with chunkColumnIndex(x, z) + 1.
+int lua_world_getChunkHeightmap(lua_State* L) {
+    return pushChunkBytes<uint8_t>(L, BP_CHUNK_AREA, [](bp_world* w, bp_vec2i p, uint8_t* out) {
+        return g_api->world.getChunkHeightmap(w, p, out); });
+}
+// Zero-based index helpers matching the API's bp_chunk_index / bp_chunk_column_index.
+int lua_world_chunkIndex(lua_State* L) {
+    lua_pushinteger(L, bp_chunk_index(checkInt32(L, 1), checkInt32(L, 2), checkInt32(L, 3)));
+    return 1;
+}
+int lua_world_chunkColumnIndex(lua_State* L) {
+    lua_pushinteger(L, bp_chunk_column_index(checkInt32(L, 1), checkInt32(L, 2)));
+    return 1;
+}
+
 // data.* (implemented locally, see "Per-player script data" above)
 int lua_data_setPlayer(lua_State* L) {
     bp_player* player = static_cast<bp_player*>(checkHandle(L, 1, "Expected a player handle"));
@@ -708,6 +784,17 @@ const luaL_Reg lua_world_fns[] = {
     {"setBlock", lua_world_setBlock},
     {"sendBlockUpdate", lua_world_sendBlockUpdate},
     {"getCurrent", lua_world_getCurrent},
+    {"isChunkLoaded", lua_world_isChunkLoaded},
+    {"isChunkFinished", lua_world_isChunkFinished},
+    {"getChunkBlocks", lua_world_getChunkBlocks},
+    {"getChunkMeta", lua_world_getChunkMeta},
+    {"getChunkBlockMeta", lua_world_getChunkBlockMeta},
+    {"getChunkBlockLight", lua_world_getChunkBlockLight},
+    {"getChunkSkyLight", lua_world_getChunkSkyLight},
+    {"getChunkLight", lua_world_getChunkLight},
+    {"getChunkHeightmap", lua_world_getChunkHeightmap},
+    {"chunkIndex", lua_world_chunkIndex},
+    {"chunkColumnIndex", lua_world_chunkColumnIndex},
     {nullptr, nullptr}
 };
 const luaL_Reg lua_data_fns[] = {
@@ -776,6 +863,14 @@ void registerApi(lua_State* L) {
     registerLib(L, "data",   lua_data_fns);
     registerLib(L, "commands", lua_commands_fns);
     registerDamageTypes(L);
+
+    // world.CHUNK_WIDTH / CHUNK_HEIGHT / CHUNK_AREA / CHUNK_VOLUME
+    lua_getglobal(L, "world");
+    lua_pushinteger(L, BP_CHUNK_WIDTH);  lua_setfield(L, -2, "CHUNK_WIDTH");
+    lua_pushinteger(L, BP_CHUNK_HEIGHT); lua_setfield(L, -2, "CHUNK_HEIGHT");
+    lua_pushinteger(L, BP_CHUNK_AREA);   lua_setfield(L, -2, "CHUNK_AREA");
+    lua_pushinteger(L, BP_CHUNK_VOLUME); lua_setfield(L, -2, "CHUNK_VOLUME");
+    lua_pop(L, 1);
 }
 
 bool readFile(const std::filesystem::path& path, std::string& out) {
@@ -979,6 +1074,36 @@ void OnBlockPlace(const bp_api* /*api*/, bp_block_place_event* ev) {
     }
 }
 
+// OnWorldChunkFinished(world, chunkX, chunkZ): chunk is loaded and fully populated.
+void OnWorldChunkFinished(const bp_api* /*api*/, bp_world_chunk_finished_event* ev) {
+    g_world = ev->world; // fallback world context, kept fresh here too
+
+    for (auto& plugin : g_plugins) {
+        lua_State* L = plugin.state.get();
+        if (!getGlobalFunction(L, "OnWorldChunkFinished")) continue;
+
+        lua_pushlightuserdata(L, ev->world);
+        lua_pushinteger(L, ev->chunkPos.x);
+        lua_pushinteger(L, ev->chunkPos.y);
+        callWithReport(L, 3, 0);
+    }
+}
+
+// OnWorldChunkUnloaded(world, chunkX, chunkZ). The chunk is no longer queryable.
+void OnWorldChunkUnloaded(const bp_api* /*api*/, bp_world_chunk_unloaded_event* ev) {
+    g_world = ev->world;
+
+    for (auto& plugin : g_plugins) {
+        lua_State* L = plugin.state.get();
+        if (!getGlobalFunction(L, "OnWorldChunkUnloaded")) continue;
+
+        lua_pushlightuserdata(L, ev->world);
+        lua_pushinteger(L, ev->chunkPos.x);
+        lua_pushinteger(L, ev->chunkPos.y);
+        callWithReport(L, 3, 0);
+    }
+}
+
 void OnEntityDamage(const bp_api* /*api*/, bp_entity_damage_event* ev) {
     for (auto& plugin : g_plugins) {
         lua_State* L = plugin.state.get();
@@ -1080,6 +1205,8 @@ bp_addon_info bp_addon(const bp_api* /*api*/) {
             /* blockBreak   */ bpa::OnBlockBreak,
             /* blockPlace   */ bpa::OnBlockPlace,
             /* blockUse     */ bpa::OnBlockUse,
+            /* worldChunkFinished  */ bpa::OnWorldChunkFinished,
+            /* worldChunkUnloaded  */ bpa::OnWorldChunkUnloaded,
             /* entityDamage */ bpa::OnEntityDamage,
             /* serverTick   */ bpa::OnServerTick,
             /* crash        */ bpa::OnCrash,
